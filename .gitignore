@@ -1,3 +1,46 @@
-/riferimenti/
-/risultati/*
-!/risultati/tempi_*.csv
+# ---------------------------------------------------------------
+# File compilati / generati dalla build (si rigenerano con setup.py)
+# ---------------------------------------------------------------
+build/
+dist/
+*.egg-info/
+*.o
+*.so
+*.pyd
+__pycache__/
+*.pyc
+ 
+# ---------------------------------------------------------------
+# Output dei test: test.py scrive Y_<versione>_*.ds2 e labels_<versione>_*.ds2
+# nella cartella da cui viene lanciato.
+# I riferimenti del docente (Y_32_*, Y_64_*, labels_32_*, labels_64_*) sono
+# gia' tracciati e restano nel repository; qui si ignora solo l'output
+# della versione OpenMP, che non ha un riferimento proprio.
+# ---------------------------------------------------------------
+Y_64omp_*.ds2
+labels_64omp_*.ds2
+ 
+# Dataset di prova generati con mkds.py
+altro-*.ds2
+ 
+# ---------------------------------------------------------------
+# Misure (misura.sh / confronta.py)
+#  - riferimenti/ e' una copia dei riferimenti (ricreata da misura.sh)
+#  - di risultati/ si tengono solo i CSV dei tempi, utili per la relazione;
+#    log di build, output e tempi grezzi delle esecuzioni si ignorano
+# ---------------------------------------------------------------
+riferimenti/
+risultati/*
+!risultati/tempi_*.csv
+ 
+# ---------------------------------------------------------------
+# Ambienti virtuali, editor, sistema operativo
+# ---------------------------------------------------------------
+venv/
+.venv/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

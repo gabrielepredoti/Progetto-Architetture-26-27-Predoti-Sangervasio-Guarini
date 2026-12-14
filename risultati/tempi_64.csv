@@ -1,0 +1,2 @@
+data,versione,dataset,ottimizzazione,thread,esecuzioni,min_s,mediana_s,max_s,maxdiffY,speedup_vs_base,speedup_vs_prec
+2026-12-14 14:32,64,size-2000x64_c-16_T40,Base: tutto in C,-,7,0.6790,0.7057,0.7201,1.11e-15,1.00,1.00
