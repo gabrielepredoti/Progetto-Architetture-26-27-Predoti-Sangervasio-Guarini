@@ -4,17 +4,24 @@
 #include <math.h>
 #include <omp.h>
 #include "common.h"
-#include <time.h>
+
+// Funzioni scritte in assembly (spectral64.nasm)
+//   out[j] = distanza^2 tra il punto pi e il punto j del dataset, j = 0..N-1
+extern void distrow(const type* DS, const type* pi, int N, int D, type* out);
+
 
 /*
-*	knngraph
-*	========
+*	knngraph_c
+*	==========
+*
+*	Versione di BASE, tutta in C: e' il punto di partenza per il confronto
+*	delle prestazioni nella relazione. Non e' usata da spectral().
 *
 *	Per ogni punto del dataset calcola i K vicini e le relative
 *	distanze al quadrato, memorizzandoli in input->nn_id e input->nn_dist.
 *	Le liste sono ordinate per distanza; a parita' vince l'indice minore.
 */
-void knngraph(params* input){
+void knngraph_c(params* input){
 	const int N = input->N;
 	const int D = input->D;
 	const MATRIX DS = input->DS;
@@ -59,6 +66,53 @@ void knngraph(params* input){
 			}
 		}
 	}
+}
+
+/*
+*	knngraph
+*	========
+*
+*	Stessa funzione di knngraph_c, ma le distanze sono calcolate dalla routine
+*	assembly distrow (AVX, 4 double per volta): per ogni punto i, distrow riempie
+*	buf[j] con la distanza^2 tra i e j per tutti i j; poi la selezione dei K
+*	vicini (identica alla versione C) scorre buf.
+*/
+void knngraph(params* input){
+	const int N = input->N;
+	const int D = input->D;
+	const MATRIX DS = input->DS;
+
+	input->nn_id   = (int*)  _mm_malloc((size_t)N * K * sizeof(int),  align);
+	input->nn_dist = (MATRIX)_mm_malloc((size_t)N * K * sizeof(type), align);
+	type* buf = (type*)_mm_malloc((size_t)N * sizeof(type), align);
+
+	for(int i = 0; i < N; i++){
+		int*  id   = &input->nn_id[i*K];
+		type* dist = &input->nn_dist[i*K];
+
+		for(int k = 0; k < K; k++){
+			id[k]   = -1;
+			dist[k] = INFINITY;
+		}
+
+		distrow(DS, &DS[i*D], N, D, buf);			// distanze di i da tutti i punti
+
+		for(int j = 0; j < N; j++){
+			if(j == i) continue;
+			type d2 = buf[j];
+			if(d2 < dist[K-1]){
+				int p = K - 1;
+				while(p > 0 && dist[p-1] > d2){
+					dist[p] = dist[p-1];
+					id[p]   = id[p-1];
+					p--;
+				}
+				dist[p] = d2;
+				id[p]   = j;
+			}
+		}
+	}
+	_mm_free(buf);
 }
 
 /*
@@ -273,17 +327,12 @@ void normalize(params* input){
 *	al termine contiene Y.
 *	Le strutture intermedie allocate qui vanno liberate con spectral_free.
 */
-static double tnow(){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec*1e-9; }
-
 void spectral(params* input){
-	double t0 = tnow();
-	knngraph(input);      double t1 = tnow();
-	affinity(input);      double t2 = tnow();
-	eigenvectors(input);  double t3 = tnow();
-	normalize(input);     double t4 = tnow();
-	fprintf(stderr, "FASI knn %.4f | affinity %.4f | eigenvectors %.4f | normalize %.4f\n", t1-t0, t2-t1, t3-t2, t4-t3);
+	knngraph(input);
+	affinity(input);
+	eigenvectors(input);
+	normalize(input);
 }
-
 
 /*
 *	spectral_free
