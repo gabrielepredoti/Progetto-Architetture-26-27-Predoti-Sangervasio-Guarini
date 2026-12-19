@@ -4,6 +4,7 @@
 #include <math.h>
 #include <omp.h>
 #include "common.h"
+#include <time.h>
 
 // Funzioni scritte in assembly (spectral64.nasm)
 //   out[j] = distanza^2 tra il punto pi e il punto j del dataset, j = 0..N-1
@@ -327,11 +328,15 @@ void normalize(params* input){
 *	al termine contiene Y.
 *	Le strutture intermedie allocate qui vanno liberate con spectral_free.
 */
+static double tnow(){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec*1e-9; }
+
 void spectral(params* input){
-	knngraph(input);
-	affinity(input);
-	eigenvectors(input);
-	normalize(input);
+	double t0 = tnow();
+	knngraph(input);      double t1 = tnow();
+	affinity(input);      double t2 = tnow();
+	eigenvectors(input);  double t3 = tnow();
+	normalize(input);     double t4 = tnow();
+	fprintf(stderr, "FASI knn %.4f | affinity %.4f | eigenvectors %.4f | normalize %.4f\n", t1-t0, t2-t1, t3-t2, t4-t3);
 }
 
 /*
