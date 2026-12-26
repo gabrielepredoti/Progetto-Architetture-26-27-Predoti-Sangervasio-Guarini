@@ -34,20 +34,31 @@ global distrow
 ;     ECX = D
 ;     R8  = out  (N double)
 ;
-; Tecnica: loop vectorization con AVX (dispensa SSE/AVX, sez. 7-8 e Tecniche
-; HW, sez. 1.1). Con i double un registro YMM contiene p = 4 elementi.
-; Per ogni riga del dataset:
-;   - ciclo quoziente: D/4 iterazioni, 4 coordinate per volta; le differenze
-;     al quadrato si accumulano in un accumulatore packed (YMM0);
-;   - riduzione dell'accumulatore: VEXTRACTF128 porta la meta' alta di YMM0
-;     in XMM1, VADDPD le somma alla meta' bassa, VHADDPD somma i due double
-;     rimasti;
-;   - ciclo resto: le D mod 4 coordinate rimaste, una alla volta (SD).
+; Tecniche (Tecniche HW, sez. 1.1 e 1.2; dispensa SSE/AVX, sez. 7-8).
+; Con i double un registro YMM contiene p = 4 elementi. Per ogni riga:
+;   1. loop vectorization + loop unrolling con UNROLL = 4: ogni iterazione
+;      del ciclo srotolato elabora p*UNROLL = 16 coordinate, con 4 accumulatori
+;      packed indipendenti (YMM0, YMM3, YMM4, YMM5). Le 4 catene di somme non
+;      dipendono l'una dall'altra, quindi le unita' SIMD replicate possono
+;      lavorare in parallelo (ILP) e le istruzioni di controllo del ciclo
+;      (cmp, dec, jmp, add dei puntatori) vengono eseguite 1 volta ogni 16
+;      coordinate invece che ogni 4;
+;   2. ciclo quoziente: (D mod 16) / 4 iterazioni da 4 coordinate, con
+;      l'accumulatore YMM0 (le coordinate che non bastano per un blocco da 16);
+;   3. riduzione: i 4 accumulatori si sommano a coppie (VADDPD), poi
+;      VEXTRACTF128 + VADDPD portano la meta' alta di YMM0 su quella bassa
+;      e VHADDPD somma i due double rimasti;
+;   4. ciclo resto: le D mod 4 coordinate rimaste, una alla volta (SD).
 ; Le righe non sono necessariamente allineate a 32 byte (lo sono solo se
 ; D e' multiplo di 4), quindi si usa VMOVUPD al posto di VMOVAPD.
 ;
 ; Il puntatore al dataset (RDI) viene fatto avanzare insieme alla scansione:
 ; dopo D elementi punta gia' all'inizio della riga successiva.
+;
+; Nota: le somme parziali sono 16 invece di 4, quindi l'ordine delle addizioni
+; cambia rispetto alla versione C. L'addizione floating-point non e'
+; associativa (Tecniche HW, sez. 2.1): il risultato puo' differire
+; dall'ultima cifra, ma l'errore resta dell'ordine di 1e-15 (double).
 ;
 ; VZEROUPPER prima di RET: la funzione ha usato i registri YMM e il codice C
 ; chiamante puo' usare istruzioni SSE (dispensa SSE/AVX, sez. 8).
@@ -58,22 +69,58 @@ global distrow
 ; ------------------------------------------------------------
 distrow:
 		mov		r9d, ecx
-		shr		r9d, 2				; R9D  = D / 4  (iterazioni del ciclo quoziente)
+		shr		r9d, 4				; R9D  = D / 16        (iterazioni del ciclo srotolato)
 		mov		r11d, ecx
-		and		r11d, 3				; R11D = D mod 4 (iterazioni del ciclo resto)
+		and		r11d, 15
+		shr		r11d, 2				; R11D = (D mod 16) / 4 (iterazioni del ciclo quoziente)
+		and		ecx, 3				; ECX  = D mod 4        (iterazioni del ciclo resto)
 
 .riga:							; per ogni punto j del dataset
 		cmp		edx, 0				; EDX = punti ancora da elaborare
 		jle		.fine
-		vxorpd		ymm0, ymm0, ymm0	; accumulatore: 4 somme parziali = 0
+		vxorpd		ymm0, ymm0, ymm0	; 4 accumulatori packed = 0
+		vxorpd		ymm3, ymm3, ymm3
+		vxorpd		ymm4, ymm4, ymm4
+		vxorpd		ymm5, ymm5, ymm5
 		mov		rax, rsi			; RAX = puntatore alla coordinata corrente di pi
-		mov		r10d, r9d			; R10D = contatore del ciclo quoziente
+		mov		r10d, r9d			; R10D = contatore del ciclo srotolato
 
-.quoziente:						; 4 coordinate per iterazione
+.srotolato:						; 16 coordinate per iterazione
 		cmp		r10d, 0
-		je		.riduzione
+		je		.quoziente_inizio
 		vmovupd		ymm1, [rax]		; pi[t..t+3]
 		vmovupd		ymm2, [rdi]		; DS[j*D + t .. t+3]
+		vsubpd		ymm1, ymm1, ymm2
+		vmulpd		ymm1, ymm1, ymm1
+		vaddpd		ymm0, ymm0, ymm1
+		vmovupd		ymm6, [rax+32]		; pi[t+4..t+7]
+		vmovupd		ymm7, [rdi+32]
+		vsubpd		ymm6, ymm6, ymm7
+		vmulpd		ymm6, ymm6, ymm6
+		vaddpd		ymm3, ymm3, ymm6
+		vmovupd		ymm8, [rax+64]		; pi[t+8..t+11]
+		vmovupd		ymm9, [rdi+64]
+		vsubpd		ymm8, ymm8, ymm9
+		vmulpd		ymm8, ymm8, ymm8
+		vaddpd		ymm4, ymm4, ymm8
+		vmovupd		ymm10, [rax+96]		; pi[t+12..t+15]
+		vmovupd		ymm11, [rdi+96]
+		vsubpd		ymm10, ymm10, ymm11
+		vmulpd		ymm10, ymm10, ymm10
+		vaddpd		ymm5, ymm5, ymm10
+		add		rax, 128
+		add		rdi, 128
+		dec		r10d
+		jmp		.srotolato
+
+.quoziente_inizio:
+		mov		r10d, r11d			; R10D = contatore del ciclo quoziente
+
+.quoziente:						; 4 coordinate per iterazione (al piu' 3 volte)
+		cmp		r10d, 0
+		je		.riduzione
+		vmovupd		ymm1, [rax]
+		vmovupd		ymm2, [rdi]
 		vsubpd		ymm1, ymm1, ymm2
 		vmulpd		ymm1, ymm1, ymm1
 		vaddpd		ymm0, ymm0, ymm1
@@ -82,11 +129,14 @@ distrow:
 		dec		r10d
 		jmp		.quoziente
 
-.riduzione:						; somma orizzontale dei 4 double di YMM0
+.riduzione:						; somma dei 4 accumulatori e somma orizzontale
+		vaddpd		ymm0, ymm0, ymm3	; YMM0 = acc0 + acc1
+		vaddpd		ymm4, ymm4, ymm5	; YMM4 = acc2 + acc3
+		vaddpd		ymm0, ymm0, ymm4	; YMM0 = somma dei 4 accumulatori
 		vextractf128	xmm1, ymm0, 1		; XMM1 = double 2,3 di YMM0
 		vaddpd		xmm0, xmm0, xmm1	; XMM0 = (s0+s2, s1+s3)
 		vhaddpd		xmm0, xmm0, xmm0	; XMM0[0] = s0+s1+s2+s3
-		mov		r10d, r11d			; R10D = contatore del ciclo resto
+		mov		r10d, ecx			; R10D = contatore del ciclo resto
 
 .resto:							; una coordinata per iterazione
 		cmp		r10d, 0
