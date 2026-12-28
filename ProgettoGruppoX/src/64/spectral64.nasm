@@ -3,7 +3,8 @@
 default rel
 
 section .data			; Sezione contenente dati inizializzati
-
+	align 8
+mezzo		dq	0.5			; costante 0.5 (usata da blend)
 section .bss			; Sezione contenente dati non inizializzati
 
 section .text			; Sezione contenente il codice macchina
@@ -13,7 +14,8 @@ section .text			; Sezione contenente il codice macchina
 ; ------------------------------------------------------------
 
 global distrow
-
+global spmm_row
+global blend
 ; ------------------------------------------------------------
 ; distrow
 ; -------
@@ -156,6 +158,199 @@ distrow:
 		add		r8, 8
 		dec		edx
 		jmp		.riga
+
+.fine:
+		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; spmm_row
+; --------
+; Calcola UNA riga del prodotto sparso M * U (M in formato CSR):
+;
+;     z[j] = sum_{e=0..ne-1} vals[e] * U[cols[e]*c + j]          j = 0..c-1
+;
+; cioe' la combinazione lineare delle righe di U indicate da cols[],
+; con pesi vals[]. Con ne = 0 scrive tutti zeri.
+;
+; Prototipo C:
+;     void spmm_row(double* z, const double* U, const int* cols,
+;                   const double* vals, int ne, int c);
+;
+; Parametri (convenzione C a 64 bit, sez. 2: primi sei parametri interi/puntatori
+; in RDI, RSI, RDX, RCX, R8, R9):
+;     RDI = z      (c double, risultato)
+;     RSI = U      (N x c double, row-major)
+;     RDX = cols   (ne int: indici di colonna degli elementi non nulli della riga)
+;     RCX = vals   (ne double: valori degli elementi non nulli della riga)
+;     R8D = ne
+;     R9D = c
+;
+; Tecniche: loop vectorization (p = 4 double per YMM) e loop unrolling.
+; Le colonne j di z vengono prodotte a blocchi, tenendo i risultati parziali
+; IN REGISTRO per tutto il ciclo sugli elementi non nulli (nessun accesso
+; in memoria a z finche' il blocco non e' finito):
+;   - blocchi da 16 colonne: 4 accumulatori YMM indipendenti (UNROLL = 4);
+;   - poi blocchi da 4 colonne: 1 accumulatore;
+;   - infine le colonne rimaste (c mod 4), una alla volta (SD).
+; Per ogni elemento non nullo, il peso vals[e] viene replicato in tutte le
+; posizioni di un registro con VBROADCASTSD e moltiplicato per la parte di
+; riga di U; si usano VMULPD + VADDPD separati (no FMA), nello stesso ordine
+; delle somme della versione C: il risultato e' IDENTICO bit a bit.
+;
+; Registri usati: RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11 e i registri YMM
+; (tutti modificabili senza ripristino, sez. 2): nessun registro da salvare.
+; ------------------------------------------------------------
+spmm_row:
+		mov		r11d, 0				; R11 = scostamento in byte della colonna j corrente (j*8)
+
+.blocco16:						; blocchi da 16 colonne
+		mov		eax, r11d
+		shr		eax, 3				; EAX = j
+		add		eax, 16
+		cmp		eax, r9d			; j + 16 > c ?
+		jg		.blocco4
+		vxorpd		ymm0, ymm0, ymm0	; 4 accumulatori = 0
+		vxorpd		ymm1, ymm1, ymm1
+		vxorpd		ymm2, ymm2, ymm2
+		vxorpd		ymm3, ymm3, ymm3
+		mov		r10d, 0				; R10D = e (indice dell'elemento non nullo)
+.e16:
+		cmp		r10d, r8d
+		jge		.salva16
+		mov		eax, [rdx+r10*4]		; EAX = cols[e]
+		imul		eax, r9d			; EAX = cols[e] * c
+		shl		rax, 3				; in byte
+		add		rax, rsi
+		add		rax, r11			; RAX = &U[cols[e]*c + j]
+		vbroadcastsd	ymm4, [rcx+r10*8]	; YMM4 = vals[e] in tutte le posizioni
+		vmovupd		ymm5, [rax]
+		vmulpd		ymm5, ymm5, ymm4
+		vaddpd		ymm0, ymm0, ymm5
+		vmovupd		ymm6, [rax+32]
+		vmulpd		ymm6, ymm6, ymm4
+		vaddpd		ymm1, ymm1, ymm6
+		vmovupd		ymm7, [rax+64]
+		vmulpd		ymm7, ymm7, ymm4
+		vaddpd		ymm2, ymm2, ymm7
+		vmovupd		ymm8, [rax+96]
+		vmulpd		ymm8, ymm8, ymm4
+		vaddpd		ymm3, ymm3, ymm8
+		inc		r10d
+		jmp		.e16
+.salva16:
+		vmovupd		[rdi+r11], ymm0
+		vmovupd		[rdi+r11+32], ymm1
+		vmovupd		[rdi+r11+64], ymm2
+		vmovupd		[rdi+r11+96], ymm3
+		add		r11, 128
+		jmp		.blocco16
+
+.blocco4:						; blocchi da 4 colonne
+		mov		eax, r11d
+		shr		eax, 3
+		add		eax, 4
+		cmp		eax, r9d			; j + 4 > c ?
+		jg		.blocco1
+		vxorpd		ymm0, ymm0, ymm0
+		mov		r10d, 0
+.e4:
+		cmp		r10d, r8d
+		jge		.salva4
+		mov		eax, [rdx+r10*4]
+		imul		eax, r9d
+		shl		rax, 3
+		add		rax, rsi
+		add		rax, r11
+		vbroadcastsd	ymm4, [rcx+r10*8]
+		vmovupd		ymm5, [rax]
+		vmulpd		ymm5, ymm5, ymm4
+		vaddpd		ymm0, ymm0, ymm5
+		inc		r10d
+		jmp		.e4
+.salva4:
+		vmovupd		[rdi+r11], ymm0
+		add		r11, 32
+		jmp		.blocco4
+
+.blocco1:						; colonne rimaste, una per volta
+		mov		eax, r11d
+		shr		eax, 3
+		cmp		eax, r9d			; j >= c ?
+		jge		.fine
+		vxorpd		xmm0, xmm0, xmm0
+		mov		r10d, 0
+.e1:
+		cmp		r10d, r8d
+		jge		.salva1
+		mov		eax, [rdx+r10*4]
+		imul		eax, r9d
+		shl		rax, 3
+		add		rax, rsi
+		add		rax, r11
+		vmovsd		xmm4, [rcx+r10*8]
+		vmovsd		xmm5, [rax]
+		vmulsd		xmm5, xmm5, xmm4
+		vaddsd		xmm0, xmm0, xmm5
+		inc		r10d
+		jmp		.e1
+.salva1:
+		vmovsd		[rdi+r11], xmm0
+		add		r11, 8
+		jmp		.blocco1
+
+.fine:
+		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; blend
+; -----
+; Passo finale dell'Eq. (7), Z = 1/2 (U + M U), su n elementi consecutivi:
+; dopo spmm_row Z contiene M U, quindi
+;
+;     Z[k] = 0.5 * (U[k] + Z[k])          k = 0..n-1
+;
+; Prototipo C:
+;     void blend(double* Z, const double* U, int n);
+;
+; Parametri:  RDI = Z (n double, in/out),  RSI = U (n double),  EDX = n
+;
+; Tecnica: loop vectorization (ciclo quoziente a 4 double + ciclo resto scalare).
+;
+; Registri usati: RCX, RDX, RSI, RDI e i registri YMM (modificabili senza ripristino).
+; ------------------------------------------------------------
+blend:
+		vbroadcastsd	ymm4, [mezzo]		; YMM4 = (0.5, 0.5, 0.5, 0.5)
+		mov		ecx, edx
+		shr		ecx, 2				; ECX = n / 4
+		and		edx, 3				; EDX = n mod 4
+
+.quoziente:
+		cmp		ecx, 0
+		je		.resto
+		vmovupd		ymm0, [rsi]
+		vmovupd		ymm1, [rdi]
+		vaddpd		ymm0, ymm0, ymm1	; U + Z
+		vmulpd		ymm0, ymm0, ymm4	; 0.5 * (U + Z)
+		vmovupd		[rdi], ymm0
+		add		rsi, 32
+		add		rdi, 32
+		dec		ecx
+		jmp		.quoziente
+
+.resto:
+		cmp		edx, 0
+		je		.fine
+		vmovsd		xmm0, [rsi]
+		vmovsd		xmm1, [rdi]
+		vaddsd		xmm0, xmm0, xmm1
+		vmulsd		xmm0, xmm0, xmm4
+		vmovsd		[rdi], xmm0
+		add		rsi, 8
+		add		rdi, 8
+		dec		edx
+		jmp		.resto
 
 .fine:
 		vzeroupper

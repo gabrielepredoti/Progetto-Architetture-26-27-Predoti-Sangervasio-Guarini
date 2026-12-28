@@ -9,7 +9,8 @@
 // Funzioni scritte in assembly (spectral64.nasm)
 //   out[j] = distanza^2 tra il punto pi e il punto j del dataset, j = 0..N-1
 extern void distrow(const type* DS, const type* pi, int N, int D, type* out);
-
+extern void spmm_row(type* z, const type* U, const int* cols, const type* vals, int ne, int c);
+extern void blend(type* Z, const type* U, int n);
 
 /*
 *	knngraph_c
@@ -271,18 +272,10 @@ void eigenvectors(params* input){
 
 	for(int t = 1; t <= T; t++){
 		// Eq. (7): Z = 1/2 (U + M U), con M sparsa in formato CSR
-		for(int i = 0; i < N; i++){
-			type* z = &Z[i*c];
-			for(int j = 0; j < c; j++) z[j] = 0;
-			for(int e = row_ptr[i]; e < row_ptr[i+1]; e++){		// riga i di M: elementi M[i][col]
-				const type  m = val[e];
-				const type* u = &U[col_idx[e]*c];				// riga 'col' di U
-				for(int j = 0; j < c; j++)
-					z[j] += m * u[j];
-			}
-			for(int j = 0; j < c; j++)
-				z[j] = 0.5 * (U[i*c + j] + z[j]);
-		}
+		// (spmm_row: riga i di M U; blend: Z = 0.5 * (U + Z) su tutta la matrice)
+		for(int i = 0; i < N; i++)
+			spmm_row(&Z[i*c], U, &col_idx[row_ptr[i]], &val[row_ptr[i]], row_ptr[i+1] - row_ptr[i], c);
+		blend(Z, U, N*c);
 		orthonormalize(Z, N, c);
 		type* tmp = U;  U = Z;  Z = tmp;						// il risultato diventa il nuovo U
 	}
