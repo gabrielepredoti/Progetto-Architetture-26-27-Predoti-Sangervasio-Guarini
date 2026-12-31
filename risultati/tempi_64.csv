@@ -3,3 +3,4 @@ data,versione,dataset,ottimizzazione,thread,esecuzioni,min_s,mediana_s,max_s,max
 2026-12-19 16:55,64,size-2000x64_c-16_T40,Loop vectorization del calcolo distanze in knngraph,-,7,0.1302,0.1359,0.1428,1.05e-15,5.19,5.19
 2026-12-26 12:11,64,size-2000x64_c-16_T40,Unrolling su distrow,-,7,0.1275,0.1299,0.1571,9.44e-16,5.43,1.05
 2026-12-28 12:02,64,size-2000x64_c-16_T40,eigenvectors: spmm_row + blend (AVX),-,7,0.0818,0.0848,0.0855,9.44e-16,8.32,1.53
+2026-12-31 18:00,64,size-2000x64_c-16_T40,eigenvectors: orthonormalize (trasposta + AVX),-,7,0.0372,0.0379,0.0677,7.22e-16,18.60,2.23
