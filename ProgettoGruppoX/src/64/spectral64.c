@@ -11,6 +11,10 @@
 extern void distrow(const type* DS, const type* pi, int N, int D, type* out);
 extern void spmm_row(type* z, const type* U, const int* cols, const type* vals, int ne, int c);
 extern void blend(type* Z, const type* U, int n);
+extern type dotprod(const type* x, const type* y, int n);
+extern void axpy_sub(type* y, const type* x, type r, int n);
+extern void scale_div(type* x, type s, int n);
+extern void transpose_m(type* dst, const type* src, int r, int k);
 
 /*
 *	knngraph_c
@@ -236,22 +240,26 @@ void affinity(params* input){
 // esattamente come la funzione orthonormalize della traccia:
 // ogni colonna j perde la componente lungo le colonne l < j gia' ortonormali,
 // poi viene divisa per la propria norma.
-static void orthonormalize(type* Z, int N, int c){
+//
+// Le colonne di Z sono distanti c elementi in memoria: lavorarci direttamente
+// significa accessi con passo c. Si trasferisce quindi Z in Zt (c x N), dove
+// ogni colonna di Z diventa una riga CONTIGUA, si ortonormalizzano le righe di
+// Zt con le routine assembly (prodotto scalare, axpy, divisione per la norma)
+// e si ritrasferisce il risultato in Z.
+// Zt e' un buffer di lavoro di N x c elementi allocato dal chiamante.
+static void orthonormalize(type* Z, int N, int c, type* Zt){
+	transpose_m(Zt, Z, N, c);							// Zt = Z^T
 	for(int j = 0; j < c; j++){
+		type* zj = &Zt[j*N];
 		for(int l = 0; l < j; l++){
-			type r = 0;										// r = z_l . z_j
-			for(int i = 0; i < N; i++)
-				r += Z[i*c + l] * Z[i*c + j];
-			for(int i = 0; i < N; i++)						// z_j = z_j - r * z_l
-				Z[i*c + j] -= r * Z[i*c + l];
+			const type* zl = &Zt[l*N];
+			type r = dotprod(zl, zj, N);				// r = z_l . z_j
+			axpy_sub(zj, zl, r, N);						// z_j = z_j - r * z_l
 		}
-		type nrm = 0;										// z_j = z_j / sqrt(z_j . z_j)
-		for(int i = 0; i < N; i++)
-			nrm += Z[i*c + j] * Z[i*c + j];
-		nrm = sqrt(nrm);
-		for(int i = 0; i < N; i++)
-			Z[i*c + j] /= nrm;
+		type nrm = sqrt(dotprod(zj, zj, N));			// z_j = z_j / sqrt(z_j . z_j)
+		scale_div(zj, nrm, N);
 	}
+	transpose_m(Z, Zt, c, N);							// Z = Zt^T
 }
 
 void eigenvectors(params* input){
@@ -264,11 +272,12 @@ void eigenvectors(params* input){
 
 	type* U = (type*)_mm_malloc((size_t)N * c * sizeof(type), align);
 	type* Z = (type*)_mm_malloc((size_t)N * c * sizeof(type), align);
+	type* Zt = (type*)_mm_malloc((size_t)N * c * sizeof(type), align);	// buffer di lavoro per orthonormalize
 
 	// Eq. (8): U(0)_ij = 1 se i mod c == j, 0 altrimenti; poi ortonormalizzata
 	for(int i = 0; i < N*c; i++) U[i] = 0;
 	for(int i = 0; i < N; i++) U[i*c + (i % c)] = 1;
-	orthonormalize(U, N, c);
+	orthonormalize(U, N, c, Zt);
 
 	for(int t = 1; t <= T; t++){
 		// Eq. (7): Z = 1/2 (U + M U), con M sparsa in formato CSR
@@ -276,11 +285,12 @@ void eigenvectors(params* input){
 		for(int i = 0; i < N; i++)
 			spmm_row(&Z[i*c], U, &col_idx[row_ptr[i]], &val[row_ptr[i]], row_ptr[i+1] - row_ptr[i], c);
 		blend(Z, U, N*c);
-		orthonormalize(Z, N, c);
+		orthonormalize(Z, N, c, Zt);
 		type* tmp = U;  U = Z;  Z = tmp;						// il risultato diventa il nuovo U
 	}
 
 	_mm_free(Z);
+	_mm_free(Zt);
 	input->U = U;
 }
 

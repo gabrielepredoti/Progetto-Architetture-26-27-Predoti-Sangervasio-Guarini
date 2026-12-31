@@ -16,6 +16,10 @@ section .text			; Sezione contenente il codice macchina
 global distrow
 global spmm_row
 global blend
+global dotprod
+global axpy_sub
+global scale_div
+global transpose_m
 ; ------------------------------------------------------------
 ; distrow
 ; -------
@@ -354,4 +358,313 @@ blend:
 
 .fine:
 		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; dotprod
+; -------
+; Prodotto scalare di due vettori di n double:
+;
+;     return sum_{i=0..n-1} x[i] * y[i]
+;
+; Prototipo C:
+;     double dotprod(const double* x, const double* y, int n);
+;
+; Parametri:  RDI = x,  RSI = y,  EDX = n
+; Valore di ritorno: XMM0 (i valori floating-point si restituiscono in XMM0, sez. 2)
+;
+; Tecniche (come distrow): loop vectorization + loop unrolling con UNROLL = 4.
+;   - ciclo srotolato: 16 elementi per iterazione, 4 accumulatori YMM
+;     indipendenti (YMM0..YMM3);
+;   - ciclo quoziente: 4 elementi per iterazione, accumulatore YMM0;
+;   - riduzione: somma dei 4 accumulatori, poi VEXTRACTF128 + VADDPD + VHADDPD;
+;   - ciclo resto: gli ultimi n mod 4 elementi, uno alla volta.
+; Le somme vengono fatte in un ordine diverso dal C (addizione floating-point
+; non associativa): il risultato puo' differire nell'ultima cifra.
+;
+; Registri usati: RCX, RDX, RSI, RDI e i registri YMM (modificabili senza ripristino).
+; ------------------------------------------------------------
+dotprod:
+		mov		ecx, edx
+		shr		ecx, 4				; ECX = n / 16
+		and		edx, 15				; EDX = n mod 16
+		vxorpd		ymm0, ymm0, ymm0
+		vxorpd		ymm1, ymm1, ymm1
+		vxorpd		ymm2, ymm2, ymm2
+		vxorpd		ymm3, ymm3, ymm3
+
+.srotolato:						; 16 elementi per iterazione
+		cmp		ecx, 0
+		je		.quoziente_inizio
+		vmovupd		ymm4, [rdi]
+		vmovupd		ymm5, [rsi]
+		vmulpd		ymm4, ymm4, ymm5
+		vaddpd		ymm0, ymm0, ymm4
+		vmovupd		ymm6, [rdi+32]
+		vmovupd		ymm7, [rsi+32]
+		vmulpd		ymm6, ymm6, ymm7
+		vaddpd		ymm1, ymm1, ymm6
+		vmovupd		ymm8, [rdi+64]
+		vmovupd		ymm9, [rsi+64]
+		vmulpd		ymm8, ymm8, ymm9
+		vaddpd		ymm2, ymm2, ymm8
+		vmovupd		ymm10, [rdi+96]
+		vmovupd		ymm11, [rsi+96]
+		vmulpd		ymm10, ymm10, ymm11
+		vaddpd		ymm3, ymm3, ymm10
+		add		rdi, 128
+		add		rsi, 128
+		dec		ecx
+		jmp		.srotolato
+
+.quoziente_inizio:
+		mov		ecx, edx
+		shr		ecx, 2				; ECX = (n mod 16) / 4
+		and		edx, 3				; EDX = n mod 4
+
+.quoziente:						; 4 elementi per iterazione
+		cmp		ecx, 0
+		je		.riduzione
+		vmovupd		ymm4, [rdi]
+		vmovupd		ymm5, [rsi]
+		vmulpd		ymm4, ymm4, ymm5
+		vaddpd		ymm0, ymm0, ymm4
+		add		rdi, 32
+		add		rsi, 32
+		dec		ecx
+		jmp		.quoziente
+
+.riduzione:
+		vaddpd		ymm0, ymm0, ymm1
+		vaddpd		ymm2, ymm2, ymm3
+		vaddpd		ymm0, ymm0, ymm2
+		vextractf128	xmm1, ymm0, 1
+		vaddpd		xmm0, xmm0, xmm1
+		vhaddpd		xmm0, xmm0, xmm0	; XMM0[0] = somma totale
+
+.resto:
+		cmp		edx, 0
+		je		.fine
+		vmovsd		xmm4, [rdi]
+		vmovsd		xmm5, [rsi]
+		vmulsd		xmm4, xmm4, xmm5
+		vaddsd		xmm0, xmm0, xmm4
+		add		rdi, 8
+		add		rsi, 8
+		dec		edx
+		jmp		.resto
+
+.fine:
+		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; axpy_sub
+; --------
+; y = y - r * x   su n elementi:
+;
+;     y[i] = y[i] - r * x[i]          i = 0..n-1
+;
+; Prototipo C:
+;     void axpy_sub(double* y, const double* x, double r, int n);
+;
+; Parametri:  RDI = y (in/out),  RSI = x,  XMM0 = r (i parametri floating-point
+;             si passano in XMM0..XMM7, sez. 2),  EDX = n
+;
+; Tecniche: loop vectorization + loop unrolling (UNROLL = 4, 16 elementi per
+; iterazione), ciclo quoziente a 4 elementi, ciclo resto scalare.
+; Moltiplicazione e sottrazione sono separate (no FMA), come nel C: il
+; risultato e' identico bit a bit.
+;
+; Registri usati: RCX, RDX, RSI, RDI e i registri YMM (modificabili senza ripristino).
+; ------------------------------------------------------------
+axpy_sub:
+		vmovddup	xmm4, xmm0			; XMM4 = (r, r)
+		vinsertf128	ymm4, ymm4, xmm4, 1	; YMM4 = (r, r, r, r)
+		mov		ecx, edx
+		shr		ecx, 4				; ECX = n / 16
+		and		edx, 15				; EDX = n mod 16
+
+.srotolato:						; 16 elementi per iterazione
+		cmp		ecx, 0
+		je		.quoziente_inizio
+		vmovupd		ymm0, [rsi]
+		vmulpd		ymm0, ymm0, ymm4	; r * x
+		vmovupd		ymm1, [rdi]
+		vsubpd		ymm1, ymm1, ymm0	; y - r * x
+		vmovupd		[rdi], ymm1
+		vmovupd		ymm2, [rsi+32]
+		vmulpd		ymm2, ymm2, ymm4
+		vmovupd		ymm3, [rdi+32]
+		vsubpd		ymm3, ymm3, ymm2
+		vmovupd		[rdi+32], ymm3
+		vmovupd		ymm5, [rsi+64]
+		vmulpd		ymm5, ymm5, ymm4
+		vmovupd		ymm6, [rdi+64]
+		vsubpd		ymm6, ymm6, ymm5
+		vmovupd		[rdi+64], ymm6
+		vmovupd		ymm7, [rsi+96]
+		vmulpd		ymm7, ymm7, ymm4
+		vmovupd		ymm8, [rdi+96]
+		vsubpd		ymm8, ymm8, ymm7
+		vmovupd		[rdi+96], ymm8
+		add		rsi, 128
+		add		rdi, 128
+		dec		ecx
+		jmp		.srotolato
+
+.quoziente_inizio:
+		mov		ecx, edx
+		shr		ecx, 2				; ECX = (n mod 16) / 4
+		and		edx, 3				; EDX = n mod 4
+
+.quoziente:						; 4 elementi per iterazione
+		cmp		ecx, 0
+		je		.resto
+		vmovupd		ymm0, [rsi]
+		vmulpd		ymm0, ymm0, ymm4
+		vmovupd		ymm1, [rdi]
+		vsubpd		ymm1, ymm1, ymm0
+		vmovupd		[rdi], ymm1
+		add		rsi, 32
+		add		rdi, 32
+		dec		ecx
+		jmp		.quoziente
+
+.resto:
+		cmp		edx, 0
+		je		.fine
+		vmovsd		xmm0, [rsi]
+		vmulsd		xmm0, xmm0, xmm4
+		vmovsd		xmm1, [rdi]
+		vsubsd		xmm1, xmm1, xmm0
+		vmovsd		[rdi], xmm1
+		add		rsi, 8
+		add		rdi, 8
+		dec		edx
+		jmp		.resto
+
+.fine:
+		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; scale_div
+; ---------
+; Divide per uno scalare n elementi:
+;
+;     x[i] = x[i] / s          i = 0..n-1
+;
+; Prototipo C:
+;     void scale_div(double* x, double s, int n);
+;
+; Parametri:  RDI = x (in/out),  XMM0 = s,  ESI = n
+;
+; Tecnica: loop vectorization (ciclo quoziente a 4 elementi + ciclo resto
+; scalare). Si usa una vera divisione (VDIVPD / VDIVSD) e non la
+; moltiplicazione per il reciproco, per ottenere gli stessi bit del C.
+;
+; Registri usati: RCX, RSI, RDI e i registri YMM (modificabili senza ripristino).
+; ------------------------------------------------------------
+scale_div:
+		vmovddup	xmm4, xmm0			; XMM4 = (s, s)
+		vinsertf128	ymm4, ymm4, xmm4, 1	; YMM4 = (s, s, s, s)
+		mov		ecx, esi
+		shr		ecx, 2				; ECX = n / 4
+		and		esi, 3				; ESI = n mod 4
+
+.quoziente:
+		cmp		ecx, 0
+		je		.resto
+		vmovupd		ymm0, [rdi]
+		vdivpd		ymm0, ymm0, ymm4
+		vmovupd		[rdi], ymm0
+		add		rdi, 32
+		dec		ecx
+		jmp		.quoziente
+
+.resto:
+		cmp		esi, 0
+		je		.fine
+		vmovsd		xmm0, [rdi]
+		vdivsd		xmm0, xmm0, xmm4
+		vmovsd		[rdi], xmm0
+		add		rdi, 8
+		dec		esi
+		jmp		.resto
+
+.fine:
+		vzeroupper
+		ret
+
+; ------------------------------------------------------------
+; transpose_m
+; -----------
+; Trasposta di una matrice r x k memorizzata row-major:
+;
+;     dst[jj*r + ii] = src[ii*k + jj]          ii = 0..r-1,  jj = 0..k-1
+;
+; (dst e' la matrice k x r, sempre row-major; dst e src non devono sovrapporsi).
+;
+; Prototipo C:
+;     void transpose_m(double* dst, const double* src, int r, int k);
+;
+; Parametri:  RDI = dst,  RSI = src,  EDX = r,  ECX = k
+;
+; Si legge src in ordine sequenziale (riga per riga) e si scrive dst con passo
+; r*8 byte. Il ciclo interno e' srotolato 4 volte (UNROLL = 4); le k mod 4
+; colonne rimaste si trattano con un ciclo resto.
+;
+; Registri usati: RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11 e XMM0..XMM3.
+; ------------------------------------------------------------
+transpose_m:
+		mov		r8d, edx
+		shl		r8, 3				; R8 = r*8 = passo in byte in dst
+		mov		r9d, 0				; R9D = ii (riga di src)
+
+.righe:
+		cmp		r9d, edx
+		jge		.fine
+		mov		rax, r9
+		shl		rax, 3
+		add		rax, rdi			; RAX = &dst[ii] (si scende di r elementi per colonna)
+		mov		r10d, ecx
+		shr		r10d, 2				; R10D = k / 4 iterazioni srotolate
+		mov		r11d, ecx
+		and		r11d, 3				; R11D = k mod 4
+
+.colonne4:						; 4 elementi per iterazione
+		cmp		r10d, 0
+		je		.colonne1
+		vmovsd		xmm0, [rsi]
+		vmovsd		xmm1, [rsi+8]
+		vmovsd		xmm2, [rsi+16]
+		vmovsd		xmm3, [rsi+24]
+		vmovsd		[rax], xmm0
+		add		rax, r8
+		vmovsd		[rax], xmm1
+		add		rax, r8
+		vmovsd		[rax], xmm2
+		add		rax, r8
+		vmovsd		[rax], xmm3
+		add		rax, r8
+		add		rsi, 32
+		dec		r10d
+		jmp		.colonne4
+
+.colonne1:
+		cmp		r11d, 0
+		je		.prossima
+		vmovsd		xmm0, [rsi]
+		vmovsd		[rax], xmm0
+		add		rsi, 8
+		add		rax, r8
+		dec		r11d
+		jmp		.colonne1
+
+.prossima:
+		inc		r9d
+		jmp		.righe
+
+.fine:
 		ret
